@@ -1,0 +1,9 @@
+[server]
+maxUploadSize = 400        # MB — ajustar según los datasets esperados
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+primaryColor = "#2563eb"
