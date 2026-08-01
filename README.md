@@ -11,6 +11,14 @@ streamlit run app.py
 
 La primera instalación de `prophet` compila Stan y puede tardar varios minutos.
 
+## Pruebas
+
+```bash
+python tests/run_all.py
+```
+
+Cuatro suites sin dependencias extra (scripts con asserts, no pytest): limpieza y agregación multinivel, parseo de fechas, manejo de duplicados, y render de la UI. Tardan ~2 minutos porque entrenan modelos Prophet reales.
+
 ## Formato de los datos
 
 ### CSV de ventas (obligatorio)
