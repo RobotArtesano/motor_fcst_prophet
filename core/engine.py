@@ -6,10 +6,10 @@ import numpy as np
 import pandas as pd
 import optuna
 from prophet import Prophet
-from prophet.diagnostics import cross_validation, performance_metrics
+from prophet.diagnostics import cross_validation
 
-from .aggregation import build_time_series
-from .cleaning import REQUIRED_COLS
+from .aggregation import build_time_series, etiqueta_serie
+from .cleaning import REQUIRED_COLS, OPTIONAL_COLS
 from .metrics import metricas_forecast
 
 logging.getLogger('cmdstanpy').setLevel(logging.WARNING)
@@ -17,6 +17,7 @@ logging.getLogger('prophet').setLevel(logging.WARNING)
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 HOLDOUT_DEFAULT = {'D': 60, 'W': 12, 'MS': 6}
+UMBRAL_INTERMITENCIA = 0.30  # % de periodos en cero que dispara advertencia
 CV_CFG = {
     'D':  ('540 days', '90 days', '30 days'),
     'W':  ('560 days', '112 days', '56 days'),
@@ -127,8 +128,7 @@ def _preparar_eventos(df_eventos: pd.DataFrame, freq: str,
 
 def ejecutar_pronostico(
     df_limpio: pd.DataFrame,
-    region: str,
-    categoria: str,
+    filtros: dict = None,
     freq: str = 'D',
     target: str = 'units',
     horizonte: int = 30,
@@ -138,16 +138,38 @@ def ejecutar_pronostico(
     n_trials: int = 15,
     interval_width: float = 0.85,
     holdout: int = None,
-    colmap: dict = REQUIRED_COLS,
+    colmap: dict = None,
     progress_callback=None,   # callable(trial_num, n_trials, best_value)
 ) -> dict:
     """Motor completo. Devuelve dict con forecast, métricas, modelo,
-    hiperparámetros, advertencias y configuración."""
+    hiperparámetros, advertencias y configuración.
+
+    `filtros` define el nivel de agregación: dict {clave: valor} con las
+    claves de DIM_KEYS (region, store, department, category, subcategory,
+    brand, sku, chanel). Lo que no se filtra se agrega; sin filtros la
+    serie es el total del dataset.
+    """
     adv = []
+    if colmap is None:
+        colmap = {**REQUIRED_COLS, **OPTIONAL_COLS}
+    filtros = {k: v for k, v in (filtros or {}).items() if v is not None}
 
     # 1) Serie de tiempo
-    ts, y_label = build_time_series(df_limpio, region, categoria, freq,
-                                    target, colmap)
+    ts, y_label = build_time_series(df_limpio, filtros, freq, target, colmap)
+    serie_label = etiqueta_serie(filtros)
+
+    # 1b) Intermitencia: Prophet asume demanda continua; sobre series con
+    # muchos ceros tiende a sobre-pronosticar y el MAPE pierde sentido.
+    pct_ceros = float((ts['y'] == 0).mean())
+    if pct_ceros > UMBRAL_INTERMITENCIA:
+        adv.append(
+            f"⚠ Serie intermitente: {pct_ceros * 100:.0f}% de los periodos "
+            f"sin venta. Prophet asume demanda continua y tiende a "
+            f"sobre-pronosticar los ceros; las métricas excluyen periodos "
+            f"en cero. Considera subir el nivel de agregación (categoría "
+            f"en vez de producto, o frecuencia semanal/mensual). Series "
+            f"intermitentes ameritan métodos específicos (Croston/TSB) "
+            f"en una versión futura.")
 
     # 2) Hold-out
     if holdout is None:
@@ -224,7 +246,17 @@ def ejecutar_pronostico(
         m.fit(train)
         df_cv = cross_validation(m, initial=ini, period=per, horizon=hor,
                                  parallel=None, disable_tqdm=True)
-        mape = performance_metrics(df_cv, rolling_window=1)['mape'].values[0]
+        # MAPE manual excluyendo y==0 (misma convención que metrics.py).
+        # performance_metrics de Prophet OMITE la columna 'mape' cuando
+        # hay ceros en la ventana de CV (series intermitentes) y accederla
+        # rompería con KeyError.
+        y_cv = df_cv['y'].values
+        nz = y_cv != 0
+        if nz.any():
+            mape = float(np.mean(np.abs(df_cv['yhat'].values[nz] - y_cv[nz])
+                                 / np.abs(y_cv[nz])))
+        else:
+            mape = float('inf')  # sin periodos evaluables en CV
         if progress_callback:
             best = min(mape, trial.study.best_value) \
                 if trial.number > 0 else mape
@@ -242,6 +274,9 @@ def ejecutar_pronostico(
     cols_pred = ['ds'] + (['reg'] if usa_regresor else [])
     pred_test = m_eval.predict(test[cols_pred])
     mets = metricas_forecast(test['y'].values, pred_test['yhat'].values)
+    if mets['MAPE'] is None:
+        adv.append("⚠ Todos los periodos del hold-out tienen venta cero: "
+                   "MAPE/Accuracy/Bias quedan indefinidos.")
     cobertura = float(((test['y'].values >= pred_test['yhat_lower'].values) &
                        (test['y'].values <= pred_test['yhat_upper'].values))
                       .mean())
@@ -269,9 +304,11 @@ def ejecutar_pronostico(
         'metricas':        {**mets, 'Cobertura_IC': round(cobertura * 100, 1)},
         'modelo':          m_final,
         'hiperparametros': params,
-        'mape_cv':         round(study.best_value * 100, 2),
+        'mape_cv':         (round(study.best_value * 100, 2)
+                            if np.isfinite(study.best_value) else None),
         'advertencias':    adv,
-        'config': {'region': region, 'categoria': categoria, 'freq': freq,
+        'config': {'filtros': filtros,
+                   'serie_label': serie_label, 'freq': freq,
                    'target': target, 'horizonte': horizonte,
                    'y_label': y_label, 'interval_width': interval_width,
                    'usa_regresor': usa_regresor,
